@@ -10,16 +10,16 @@ placeholder stats.
 
 import pickle
 import sys
-import time
 from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 
-from nba_api.stats.endpoints import leaguegamefinder, scoreboardv3
+from nba_api.stats.endpoints import scoreboardv3
 from nba_api.stats.static import teams
 
 import nba_features as nf
+from nba_game_predictor import fetch_games_for_season
 
 # team_id -> static team record, for resolving names on future games
 # (line scores are empty for unplayed games, so we can't rely on them)
@@ -37,9 +37,12 @@ def _team_name(team_id):
 # ---------------------------------------------------------------------------
 # Season helper
 # ---------------------------------------------------------------------------
-def get_current_season():
-    now = datetime.now()
-    start_year = now.year - 1 if now.month < 10 else now.year
+def get_season_year(date):
+    """Start year of the season a date falls in (2026 for 2026-27)."""
+    return date.year - 1 if date.month < 10 else date.year
+
+
+def season_name(start_year):
     return f"{start_year}-{str(start_year + 1)[-2:]}"
 
 
@@ -92,67 +95,73 @@ def find_next_game_day(max_days_ahead=14):
 
 
 # ---------------------------------------------------------------------------
-# Recent game log for a team (raw - feature engineering happens in the module)
+# This season's completed games, and team strength going into game_date
 # ---------------------------------------------------------------------------
-def get_team_log(team_abbr, n_games=25):
+def get_league_games(game_date):
     """
-    Return a team's most recent completed games (raw rows).
+    Every completed game this season before game_date (one row per team).
 
-    Uses LeagueGameFinder - the SAME endpoint the model trained on - so the
-    columns (incl. PLUS_MINUS, which TeamGameLog omits) and their names match
-    training exactly. Pulls Regular Season AND Playoffs and keeps whichever
-    games are most recent, so 'recent form' reflects a postseason run when
-    relevant rather than stale regular-season games.
+    Includes playoffs so 'recent form' reflects a postseason run. Games on
+    game_date itself are left out, so a finished or in-progress game can never
+    be used to predict itself.
     """
+    season = season_name(get_season_year(game_date))
+    parts = [fetch_games_for_season(season, t) for t in ("Regular Season", "Playoffs")]
+    parts = [p for p in parts if not p.empty]
+    if not parts:
+        raise RuntimeError(f"no {season} games found")
+
+    df = pd.concat(parts, ignore_index=True)
+    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
+    done = df["WL"].notna() & (df["GAME_DATE"] < pd.to_datetime(game_date))
+    return df[done].drop_duplicates(["GAME_ID", "TEAM_ID"]).reset_index(drop=True)
+
+
+def get_team_strength(ratings, league_games, game_date):
+    """
+    Start from the saved ratings of the last season before this one, then
+    replay the games since, using the same code as training.
+    """
+    current = get_season_year(game_date)
+    saved = [year for year in ratings if year < current]
+    if not saved:
+        raise RuntimeError("team ratings are missing. Run nba_game_predictor.py first.")
+
+    strength = nf.TeamStrength(ratings[max(saved)])
+    for year in range(max(saved) + 1, current):  # seasons since the last training
+        games = fetch_games_for_season(season_name(year))
+        games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
+        nf.add_strength_features(games, strength)
+    nf.add_strength_features(league_games, strength)
+    return strength
+
+
+def get_team_log(league_games, team_abbr, n_games=25):
+    """Return a team's most recent completed games (raw rows)."""
     matches = [t for t in teams.get_teams() if t["abbreviation"] == team_abbr]
     if not matches:
         print(f"Error: team {team_abbr} not found")
         return None
-    team_id = matches[0]["id"]
-    season = get_current_season()
-
-    logs = []
-    for season_type in ("Regular Season", "Playoffs"):
-        time.sleep(0.6)
-        try:
-            gf = leaguegamefinder.LeagueGameFinder(
-                team_id_nullable=team_id,
-                season_nullable=season,
-                league_id_nullable="00",
-                season_type_nullable=season_type,
-                timeout=60,
-            )
-            part = gf.get_data_frames()[0]
-            if not part.empty:
-                logs.append(part)
-        except Exception as e:
-            print(f"Error: could not get {season_type} games for {team_abbr}: {e}")
-
-    if not logs:
-        print(f"Error: no {season} games found for {team_abbr}")
+    df = league_games[league_games["TEAM_ID"] == matches[0]["id"]].copy()
+    if df.empty:
+        print(f"Error: no games found this season for {team_abbr}")
         return None
-
-    df = pd.concat(logs, ignore_index=True)
     df["TEAM_ABBREVIATION"] = team_abbr
-    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"])
-    if "GAME_ID" in df.columns:
-        df = df.drop_duplicates(subset="GAME_ID")
     return df.sort_values("GAME_DATE").tail(n_games)
 
 
 # ---------------------------------------------------------------------------
 # Build the model input for one matchup
 # ---------------------------------------------------------------------------
-def build_game_vector(home_abbr, away_abbr, feature_names, game_date=None):
+def build_game_vector(home_abbr, away_abbr, feature_names, game_date,
+                      league_games, strength):
     """
     Returns (X_row, missing) where X_row is a one-row DataFrame aligned to
     feature_names, and missing is the list of selected features that could
     not be computed (helps diagnose silent degradation).
     """
-    game_date = pd.to_datetime(game_date) if game_date else datetime.now()
-
-    home_log = get_team_log(home_abbr)
-    away_log = get_team_log(away_abbr)
+    home_log = get_team_log(league_games, home_abbr)
+    away_log = get_team_log(league_games, away_abbr)
     if home_log is None or away_log is None:
         return None, None
 
@@ -160,6 +169,9 @@ def build_game_vector(home_abbr, away_abbr, feature_names, game_date=None):
                                            is_home=True, opponent_abbr=away_abbr)
     away_feats = nf.upcoming_team_features(away_log, away_abbr, game_date,
                                            is_home=False, opponent_abbr=home_abbr)
+
+    home_feats.update(strength.features(home_log["TEAM_ID"].iloc[0]))
+    away_feats.update(strength.features(away_log["TEAM_ID"].iloc[0]))
 
     matchup = nf.build_matchup_features(home_feats, away_feats)
 
@@ -176,11 +188,14 @@ def _clean(v):
 # ---------------------------------------------------------------------------
 # Predict today's games
 # ---------------------------------------------------------------------------
-def predict_todays_games(model, feature_names):
+def predict_todays_games(model, feature_names, ratings):
     games_df, game_date = find_next_game_day()
     if games_df is None or games_df.empty:
         print("No games found in the next two weeks.")
         return None
+
+    league_games = get_league_games(game_date)
+    strength = get_team_strength(ratings, league_games, game_date)
 
     print(f"Predictions for {game_date:%A, %B %d, %Y}")
 
@@ -188,7 +203,8 @@ def predict_todays_games(model, feature_names):
     for _, game in games_df.iterrows():
         name = f"{game['away_team']} @ {game['home_team']}"
         X_row, missing = build_game_vector(
-            game["home_abbr"], game["away_abbr"], feature_names, game_date=game_date
+            game["home_abbr"], game["away_abbr"], feature_names, game_date,
+            league_games, strength
         )
         if X_row is None:
             print(f"\n{name}\n  Error: skipped, no team data")
@@ -202,16 +218,16 @@ def predict_todays_games(model, feature_names):
         home_p = float(model.predict_proba(X_row)[0][1])
         away_p = 1.0 - home_p
         winner = game["home_team"] if home_p >= 0.5 else game["away_team"]
-        conf = max(home_p, away_p)
+        confidence = max(home_p, away_p)
 
-        print(f"\n{name}\n  Winner: {winner} ({conf:.1%})")
+        print(f"\n{name}\n  Winner: {winner} ({confidence:.1%})")
         if missing:
             print("  Warning: may be unreliable, some recent stats are missing")
 
         predictions.append({
             "home_team": game["home_team"], "away_team": game["away_team"],
             "predicted_winner": winner, "home_win_prob": round(home_p, 4),
-            "away_win_prob": round(away_p, 4), "confidence": round(conf, 4),
+            "away_win_prob": round(away_p, 4), "confidence": round(confidence, 4),
         })
 
     return pd.DataFrame(predictions)
@@ -225,8 +241,10 @@ def main():
         model = pickle.load(f)
     with open("feature_names.pkl", "rb") as f:
         feature_names = pickle.load(f)
+    with open("team_ratings.pkl", "rb") as f:
+        ratings = pickle.load(f)
 
-    preds = predict_todays_games(model, feature_names)
+    preds = predict_todays_games(model, feature_names, ratings)
     if preds is not None and not preds.empty:
         preds.to_csv(f"predictions_{datetime.now():%Y%m%d_%H%M%S}.csv", index=False)
 
