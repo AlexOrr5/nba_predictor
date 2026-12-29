@@ -11,14 +11,16 @@ Key changes from v4.0:
     the live predictor, eliminating train/serve skew.
   * Matchups are oriented home vs away (not arbitrary iloc[0]/iloc[1]), so the
     model learns the true home-court base rate.
-  * Probabilities are calibrated (isotonic) so the confidence buckets in the
+  * Probabilities are calibrated (sigmoid) so the confidence buckets in the
     live predictor mean what they say.
 """
 
+import copy
 import pickle
 import sys
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
@@ -26,7 +28,7 @@ from sklearn.feature_selection import SelectFromModel
 from sklearn.metrics import accuracy_score
 from xgboost import XGBClassifier
 
-from nba_api.stats.endpoints import leaguegamefinder
+from nba_api.stats.endpoints import leaguegamefinder, leaguegamelog
 
 import nba_features as nf
 
@@ -43,25 +45,40 @@ API_FETCH_BACKOFF = 5
 # ---------------------------------------------------------------------------
 # 1. FETCH
 # ---------------------------------------------------------------------------
-def fetch_games_for_season(season, season_type="Regular Season"):
-    """Fetch all team-game rows for a season (one row per team per game)."""
+def _fetch(season, call):
+    """Run one download, retrying if it fails."""
     time.sleep(1)
     for attempt in range(1, API_FETCH_RETRIES + 1):
         try:
-            gf = leaguegamefinder.LeagueGameFinder(
-                season_nullable=season,
-                league_id_nullable="00",          # NBA only (excludes G-League etc.)
-                season_type_nullable=season_type,
-                timeout=API_FETCH_TIMEOUT,
-            )
-            df = gf.get_data_frames()[0]
-            df["SEASON"] = season
-            return df
+            return call().get_data_frames()[0]
         except Exception as e:
             if attempt < API_FETCH_RETRIES:
                 time.sleep(API_FETCH_BACKOFF * attempt)
                 continue
             raise RuntimeError(f"could not download the {season} season: {e}") from e
+
+
+def fetch_games_for_season(season, season_type="Regular Season"):
+    """Fetch all team-game rows for a season (one row per team per game)."""
+    df = _fetch(season, lambda: leaguegamefinder.LeagueGameFinder(
+        season_nullable=season,
+        league_id_nullable="00",          # NBA only (excludes G-League etc.)
+        season_type_nullable=season_type,
+        timeout=API_FETCH_TIMEOUT,
+    ))
+    df["SEASON"] = season
+    return df
+
+
+def fetch_players_for_season(season, season_type="Regular Season"):
+    """Fetch every player's box scores for a season (one row per game)."""
+    return _fetch(season, lambda: leaguegamelog.LeagueGameLog(
+        season=season,
+        league_id="00",
+        player_or_team_abbreviation="P",
+        season_type_all_star=season_type,
+        timeout=API_FETCH_TIMEOUT,
+    ))
 
 
 def generate_season_list(start, end):
@@ -75,20 +92,25 @@ def generate_season_list(start, end):
 def build_matchup_dataset(start=FIRST_SEASON, end=LAST_SEASON):
     """
     Returns (matchups, ratings) where ratings maps each season's start year to
-    the Elo ratings at its end, so the live predictor can pick up from there.
+    the team strength at its end, so the live predictor can pick up from there.
     """
     strength = nf.TeamStrength()
+    tracker = nf.PlayerTracker()
     ratings = {}
     all_games = []
     for season in generate_season_list(start, end):
-        games = fetch_games_for_season(season)
-        if games.empty:
+        with ThreadPoolExecutor(2) as pool:
+            players = pool.submit(fetch_players_for_season, season)
+            games = fetch_games_for_season(season)
+            players = players.result()
+        if games.empty or players.empty:
             raise RuntimeError(f"no games returned for the {season} season")
         games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
         games = nf.add_rolling_features(games)
         games = nf.add_strength_features(games, strength)
+        games = nf.add_absence_features(games, players, tracker)
         games["SEASON_NUM"] = int(season[:4])
-        ratings[int(season[:4])] = dict(strength.elo)
+        ratings[int(season[:4])] = copy.deepcopy(strength)
         all_games.append(games)
 
     df = pd.concat(all_games, ignore_index=True)
@@ -166,14 +188,17 @@ def evaluate(df):
 
 
 def _calibrate(base, X_cal, y_cal):
-    """Isotonic calibration of an already-fitted model, across sklearn versions."""
+    """
+    Calibrate an already-fitted model, across sklearn versions. Sigmoid is
+    smooth; isotonic moved in steps and could claim a game was 100% certain.
+    """
     try:  # sklearn >= 1.6
         from sklearn.frozen import FrozenEstimator
-        model = CalibratedClassifierCV(FrozenEstimator(base), method="isotonic")
+        model = CalibratedClassifierCV(FrozenEstimator(base), method="sigmoid")
         model.fit(X_cal, y_cal)
         return model
     except Exception:  # sklearn < 1.6
-        model = CalibratedClassifierCV(base, method="isotonic", cv="prefit")
+        model = CalibratedClassifierCV(base, method="sigmoid", cv="prefit")
         model.fit(X_cal, y_cal)
         return model
 
@@ -191,8 +216,9 @@ def main():
         pickle.dump(model, f)
     with open("feature_names.pkl", "wb") as f:
         pickle.dump(selected_features, f)
+    # Two seasons are enough: live predictions start from the one before theirs.
     with open("team_ratings.pkl", "wb") as f:
-        pickle.dump(ratings, f)
+        pickle.dump({year: ratings[year] for year in sorted(ratings)[-2:]}, f)
 
     print(f"Trained on {FIRST_SEASON} to {LAST_SEASON} ({len(dataset)} games)")
     print(f"Test accuracy on {LAST_SEASON}: {accuracy:.1%}")

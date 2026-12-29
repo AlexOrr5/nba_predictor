@@ -1,5 +1,7 @@
 """Tests for nba_features.py. No network needed. Run with: python -m pytest"""
 
+import copy
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -137,11 +139,12 @@ def test_live_ratings_from_saved_file_match_training():
     second = make_season([(1, 2, 90, 120), (2, 1, 101, 99), (1, 2, 105, 104)])
     trained = nf.TeamStrength()
     nf.add_strength_features(first, trained)
-    saved = dict(trained.elo)
+    saved = copy.deepcopy(trained)
     rows = nf.add_strength_features(second, trained)
 
-    live = nf.TeamStrength(saved)
+    live = copy.deepcopy(saved)
     nf.add_strength_features(second.iloc[:-2], live)  # everything before the last game
+    live.advance_to(second["GAME_DATE"].iloc[-1])
     for _, row in rows.iloc[-2:].iterrows():
         feats = live.features(row["TEAM_ID"])
         for col in nf.STRENGTH_COLS:
@@ -157,3 +160,52 @@ def test_neutral_site_games_are_skipped():
 
     third = rows[rows["TEAM_ID"] == 1].iloc[2]
     assert third["season_margin"] == pytest.approx(10 / (1 + nf.MARGIN_PRIOR_GAMES))
+
+
+def test_opponent_adjusted_ratings_reward_a_harder_schedule():
+    # 1 and 2 both win by 5, but 1 beat the strong team and 2 beat the weak one.
+    ratings = nf.OpponentAdjustedRatings(half_life=150)
+    day = pd.Timestamp("2025-11-01")
+    ratings.advance_to(day)
+    for _ in range(5):
+        ratings.record_game("strong", "weak", 20)
+    ratings.record_game(1, "strong", 5)
+    ratings.record_game(2, "weak", 5)
+    ratings.advance_to(day + pd.Timedelta(days=1))
+    assert ratings.rating("strong") > 0 > ratings.rating("weak")
+    assert ratings.rating(1) > ratings.rating(2)
+
+
+def box(*players):
+    """(player_id, minutes, game score) -> tracker rows."""
+    return [(pid, f"Player {pid}", minutes, score) for pid, minutes, score in players]
+
+
+def test_missing_regular_is_counted_but_bench_player_is_not():
+    t = nf.PlayerTracker()
+    t.record_game("A", box((1, 35, 20.0), (2, 30, 10.0), (3, 5, 2.0)))
+    assert t.regulars("A") == {1: 20.0, 2: 10.0}
+    t.record_game("A", box((2, 30, 10.0)))
+    assert t.missed["A"][-1] == 20.0
+    assert t.missed_last_game("A") == {1}
+    assert t.missing_recent("A") == 10.0  # 0 and 20 over two games
+
+
+def test_traded_player_is_not_missing():
+    t = nf.PlayerTracker()
+    t.record_game("A", box((1, 35, 20.0), (2, 30, 10.0)))
+    t.record_game("B", box((1, 35, 20.0)))
+    assert t.regulars("A") == {2: 10.0}
+
+
+def test_missing_recent_does_not_see_the_current_game():
+    stats = ["PTS", "FGM", "FGA", "FTA", "FTM", "OREB", "DREB", "STL", "AST", "BLK", "PF", "TOV"]
+    rows = [("g1", "2025-11-01", 1), ("g1", "2025-11-01", 2),
+            ("g2", "2025-11-03", 2), ("g3", "2025-11-05", 2)]
+    players = pd.DataFrame(rows, columns=["GAME_ID", "GAME_DATE", "PLAYER_ID"])
+    players = players.assign(TEAM_ID=7, PLAYER_NAME="x", MIN=30, **{c: 0 for c in stats})
+    players["PTS"] = 10
+    found = nf.replay_players(players, nf.PlayerTracker())
+    assert found[("g1", 7)] == (0.0, 0.0)
+    assert found[("g2", 7)] == (10.0, 0.0)
+    assert found[("g3", 7)] == (10.0, 5.0)

@@ -17,6 +17,8 @@ Design rules that keep this honest:
     can learn the real home-court base rate and so train == serve.
 """
 
+from collections import defaultdict, deque
+
 import numpy as np
 import pandas as pd
 
@@ -187,9 +189,9 @@ def per_team_feature_columns():
 
 
 # ---------------------------------------------------------------------------
-# Team strength: Elo rating and season-long point margin
+# Team strength: Elo, season-long point margin, opponent-adjusted ratings
 # ---------------------------------------------------------------------------
-STRENGTH_COLS = ["elo", "season_margin"]
+STRENGTH_COLS = ["elo", "season_margin", "rating_short", "rating_long"]
 
 ELO_START = 1500.0
 ELO_K = 20.0              # how fast ratings move
@@ -198,13 +200,68 @@ ELO_CARRYOVER = 0.75      # share of a rating kept between seasons
 ELO_SEASON_MEAN = 1505.0
 MARGIN_PRIOR_GAMES = 10   # pulls early-season margins toward 0
 
+# Days until a game counts half as much in the opponent-adjusted ratings
+RATING_HALF_LIVES = {"rating_short": 40, "rating_long": 150}
+RATING_SHRINK = 4.0       # pulls ratings toward 0 when there are few games
+RATING_MAX_MARGIN = 25    # blowouts beyond this add nothing
+RATING_MAX_GAP_DAYS = 45  # the summer break fades old games by at most this
+MAX_TEAMS = 40
+
+
+class OpponentAdjustedRatings:
+    """
+    Points better than an average team, given who each team has played.
+
+    Every game says: home rating - away rating + home edge = margin. Solving
+    all of those equations together (weighted least squares, recent games
+    counting more) gives the ratings.
+    """
+
+    def __init__(self, half_life):
+        self.half_life = half_life
+        self.index = {}  # team_id -> row; row 0 is the home edge
+        self.lhs = np.zeros((MAX_TEAMS + 1, MAX_TEAMS + 1))
+        self.rhs = np.zeros(MAX_TEAMS + 1)
+        self.solved = np.zeros(MAX_TEAMS + 1)
+        self.date = None
+
+    def _row(self, team_id):
+        return self.index.setdefault(team_id, len(self.index) + 1)
+
+    def advance_to(self, date):
+        """Solve using games before `date`. Call before reading rating()."""
+        if self.date is not None:
+            if date == self.date:
+                return
+            days = min((date - self.date).days, RATING_MAX_GAP_DAYS)
+            fade = 0.5 ** (days / self.half_life)
+            self.lhs *= fade
+            self.rhs *= fade
+        self.date = date
+        self.solved = np.linalg.solve(
+            self.lhs + RATING_SHRINK * np.eye(len(self.rhs)), self.rhs)
+
+    def rating(self, team_id):
+        return float(self.solved[self._row(team_id)])
+
+    def record_game(self, home_id, away_id, margin):
+        game = np.zeros(len(self.rhs))
+        game[0], game[self._row(home_id)], game[self._row(away_id)] = 1, 1, -1
+        self.lhs += np.outer(game, game)
+        self.rhs += game * np.clip(margin, -RATING_MAX_MARGIN, RATING_MAX_MARGIN)
+
 
 class TeamStrength:
-    """Running team ratings. Read features() before a game, then record it."""
+    """
+    Running team ratings. For each game: advance_to() its date, read
+    features(), then record it.
+    """
 
     def __init__(self, elo=None):
         self.elo = dict(elo or {})
         self.margins = {}  # team_id -> (total point margin, games)
+        self.adjusted = {name: OpponentAdjustedRatings(half_life)
+                         for name, half_life in RATING_HALF_LIVES.items()}
 
     def start_season(self):
         """Pull ratings part way back to average and reset season margins."""
@@ -212,10 +269,17 @@ class TeamStrength:
                     for t, e in self.elo.items()}
         self.margins = {}
 
+    def advance_to(self, date):
+        for ratings in self.adjusted.values():
+            ratings.advance_to(pd.Timestamp(date))
+
     def features(self, team_id):
         total, games = self.margins.get(team_id, (0.0, 0))
-        return {"elo": self.elo.get(team_id, ELO_START),
-                "season_margin": total / (games + MARGIN_PRIOR_GAMES)}
+        feats = {"elo": self.elo.get(team_id, ELO_START),
+                 "season_margin": total / (games + MARGIN_PRIOR_GAMES)}
+        feats.update({name: ratings.rating(team_id)
+                      for name, ratings in self.adjusted.items()})
+        return feats
 
     def record_game(self, home_id, away_id, home_pts, away_pts):
         home_elo = self.elo.get(home_id, ELO_START)
@@ -235,6 +299,8 @@ class TeamStrength:
         for team_id, m in ((home_id, margin), (away_id, -margin)):
             total, games = self.margins.get(team_id, (0.0, 0))
             self.margins[team_id] = (total + m, games + 1)
+        for ratings in self.adjusted.values():
+            ratings.record_game(home_id, away_id, margin)
 
 
 def add_strength_features(games, strength):
@@ -257,6 +323,7 @@ def add_strength_features(games, strength):
 
     rows, values = [], []
     for g in pairs.sort_values(["GAME_DATE_h", "GAME_ID"]).itertuples():
+        strength.advance_to(g.GAME_DATE_h)
         for row, team_id in ((g.row_h, g.TEAM_ID_h), (g.row_a, g.TEAM_ID_a)):
             rows.append(row)
             values.append(strength.features(team_id))
@@ -264,6 +331,96 @@ def add_strength_features(games, strength):
 
     if rows:
         games.loc[rows, STRENGTH_COLS] = pd.DataFrame(values)[STRENGTH_COLS].to_numpy()
+    return games
+
+
+# ---------------------------------------------------------------------------
+# Missing players
+# ---------------------------------------------------------------------------
+ABSENCE_COLS = ["missing_now", "missing_recent"]
+
+REGULAR_MIN_MINUTES = 15  # average minutes that make a player a regular
+PLAYER_GAMES = 20         # games used for a player's averages
+TEAM_GAMES = 10           # a regular has played in one of these
+
+
+def game_score(p):
+    """Hollinger game score: one number for a player's box score."""
+    return (p["PTS"] + 0.4 * p["FGM"] - 0.7 * p["FGA"] - 0.4 * (p["FTA"] - p["FTM"])
+            + 0.7 * p["OREB"] + 0.3 * p["DREB"] + p["STL"] + 0.7 * p["AST"]
+            + 0.7 * p["BLK"] - 0.4 * p["PF"] - p["TOV"])
+
+
+class PlayerTracker:
+    """Who each team's regulars are, going into its next game."""
+
+    def __init__(self):
+        self.names = {}
+        self.team = {}  # player_id -> team last played for
+        self.recent = defaultdict(lambda: deque(maxlen=PLAYER_GAMES))
+        self.start_season()
+
+    def start_season(self):
+        self.lineups = defaultdict(lambda: deque(maxlen=TEAM_GAMES))
+        self.missed = defaultdict(lambda: deque(maxlen=TEAM_GAMES))
+
+    def regulars(self, team_id):
+        """{player_id: average game score} for the team's current regulars."""
+        found = {}
+        for player in set().union(*self.lineups[team_id]):
+            if self.team[player] != team_id:
+                continue  # traded away
+            minutes, scores = zip(*self.recent[player])
+            if np.mean(minutes) >= REGULAR_MIN_MINUTES:
+                found[player] = max(float(np.mean(scores)), 0.0)
+        return found
+
+    def missed_last_game(self, team_id):
+        lineups = self.lineups[team_id]
+        return set(self.regulars(team_id)) - lineups[-1] if lineups else set()
+
+    def missing_recent(self, team_id):
+        """Average production missing over the team's recent games."""
+        missed = self.missed[team_id]
+        return float(np.mean(missed)) if missed else 0.0
+
+    def record_game(self, team_id, players):
+        """players: (player_id, name, minutes, game score) for all who played."""
+        played = {p[0] for p in players}
+        self.missed[team_id].append(sum(
+            v for p, v in self.regulars(team_id).items() if p not in played))
+        self.lineups[team_id].append(played)
+        for player, name, minutes, score in players:
+            self.names[player] = name
+            self.team[player] = team_id
+            self.recent[player].append((minutes, score))
+
+
+def replay_players(players, tracker):
+    """
+    Run one season of player box scores through the tracker, in date order.
+    Returns {(GAME_ID, TEAM_ID): (missing_now, missing_recent)}, where
+    missing_now is the production of regulars who did not play that game.
+    """
+    tracker.start_season()
+    players = players[players["MIN"].fillna(0) > 0].copy()
+    players["SCORE"] = game_score(players)
+    result = {}
+    for (_, game_id, team_id), box in players.groupby(["GAME_DATE", "GAME_ID", "TEAM_ID"]):
+        before = tracker.missing_recent(team_id)
+        tracker.record_game(team_id, list(zip(
+            box["PLAYER_ID"], box["PLAYER_NAME"], box["MIN"], box["SCORE"])))
+        result[(game_id, team_id)] = (tracker.missed[team_id][-1], before)
+    return result
+
+
+def add_absence_features(games, players, tracker):
+    """Add ABSENCE_COLS to one season of league games."""
+    found = replay_players(players, tracker)
+    games = games.copy()
+    values = [found.get(key, (np.nan, np.nan))
+              for key in zip(games["GAME_ID"], games["TEAM_ID"])]
+    games[ABSENCE_COLS] = np.array(values, dtype=float)
     return games
 
 
@@ -276,7 +433,7 @@ def build_matchup_features(home_feats, away_feats):
     always oriented home - away. Identical at train and serve time.
     """
     feats = {}
-    for col in per_team_feature_columns() + STRENGTH_COLS:
+    for col in per_team_feature_columns() + STRENGTH_COLS + ABSENCE_COLS:
         h = home_feats.get(col, np.nan)
         a = away_feats.get(col, np.nan)
         if pd.notna(h) and pd.notna(a):
@@ -299,7 +456,7 @@ def build_matchup_features(home_feats, away_feats):
 
 def matchup_feature_columns():
     """Full ordered list of matchup feature names (pre feature-selection)."""
-    cols = [f"diff_{c}" for c in per_team_feature_columns() + STRENGTH_COLS]
+    cols = [f"diff_{c}" for c in per_team_feature_columns() + STRENGTH_COLS + ABSENCE_COLS]
     cols += ["home_form", "rest_advantage", "travel_fatigue_diff"]
     return cols
 

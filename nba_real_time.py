@@ -8,9 +8,11 @@ model trained on - so there is no train/serve skew and no fabricated
 placeholder stats.
 """
 
+import copy
 import pickle
 import sys
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -19,10 +21,12 @@ from nba_api.stats.endpoints import scoreboardv3
 from nba_api.stats.static import teams
 
 import nba_features as nf
-from nba_game_predictor import fetch_games_for_season
+import nba_injuries
+import nba_results
+from nba_game_predictor import fetch_games_for_season, fetch_players_for_season
 
 # Below this confidence a game is labelled a toss-up. In testing, picks at or
-# above it were right about 71% of the time, against 66% for all games.
+# above it were right about 72% of the time, against 66% for all games.
 TOSS_UP_BELOW = 0.60
 
 # team_id -> static team record, for resolving names on future games
@@ -53,13 +57,11 @@ def season_name(start_year):
 # ---------------------------------------------------------------------------
 # Schedule: games for a given day offset, with fallback to the next slate
 # ---------------------------------------------------------------------------
-def get_games_for_offset(day_offset):
+def get_games_on(target_date):
     """
-    Fetch scheduled games for today + day_offset using ScoreboardV3.
+    Fetch one day's games using ScoreboardV3.
     (ScoreboardV2 returns broken/empty data for 2025-26, so V3 is required.)
-    Returns (DataFrame, date) where date is the calendar day queried.
     """
-    target_date = (datetime.now() + timedelta(days=day_offset)).date()
     try:
         sb = scoreboardv3.ScoreboardV3(
             game_date=target_date.strftime("%Y-%m-%d"), league_id="00", timeout=30
@@ -67,7 +69,7 @@ def get_games_for_offset(day_offset):
         data = sb.get_dict()
     except Exception as e:
         print(f"Error: could not get the schedule for {target_date}: {e}")
-        return pd.DataFrame(), target_date
+        return pd.DataFrame()
 
     games = []
     for g in data.get("scoreboard", {}).get("games", []):
@@ -76,14 +78,25 @@ def get_games_for_offset(day_offset):
         label = " ".join(x for x in (g.get("gameLabel"), g.get("gameSubLabel")) if x)
         games.append({
             "game_id": g.get("gameId"),
+            "game_state": g.get("gameStatus"),  # 1 scheduled, 2 live, 3 final
+            "tip_off": g.get("gameTimeUTC"),
             "game_status": g.get("gameStatusText", ""),
             "game_label": (label or g.get("seriesText") or "").strip(),
             "home_team": home.get("teamName") or _team_name(home.get("teamId")),
             "home_abbr": home.get("teamTricode") or _team_abbr(home.get("teamId")),
+            "home_score": home.get("score"),
             "away_team": away.get("teamName") or _team_name(away.get("teamId")),
             "away_abbr": away.get("teamTricode") or _team_abbr(away.get("teamId")),
+            "away_score": away.get("score"),
         })
-    return pd.DataFrame(games), target_date
+    return pd.DataFrame(games)
+
+
+def has_started(game):
+    if game["game_state"] != 1:
+        return True
+    tip_off = pd.to_datetime(game["tip_off"], utc=True, errors="coerce")
+    return pd.notna(tip_off) and tip_off <= datetime.now(timezone.utc)
 
 
 def find_next_game_day(max_days_ahead=14):
@@ -92,7 +105,8 @@ def find_next_game_day(max_days_ahead=14):
     day within max_days_ahead that has games. (None, None) if nothing found.
     """
     for offset in range(max_days_ahead + 1):
-        games_df, date = get_games_for_offset(offset)
+        date = (datetime.now() + timedelta(days=offset)).date()
+        games_df = get_games_on(date)
         if not games_df.empty:
             return games_df, date
     return None, None
@@ -131,13 +145,46 @@ def get_team_strength(ratings, league_games, game_date):
     if not saved:
         raise RuntimeError("team ratings are missing. Run nba_game_predictor.py first.")
 
-    strength = nf.TeamStrength(ratings[max(saved)])
+    strength = copy.deepcopy(ratings[max(saved)])
     for year in range(max(saved) + 1, current):  # seasons since the last training
         games = fetch_games_for_season(season_name(year))
         games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
         nf.add_strength_features(games, strength)
     nf.add_strength_features(league_games, strength)
+    strength.advance_to(game_date)
     return strength
+
+
+def get_player_tracker(league_games, game_date):
+    """
+    Each team's regulars going into game_date. Last season is replayed first
+    so players have averages from opening night.
+    """
+    current = get_season_year(game_date)
+    season = season_name(current)
+    with ThreadPoolExecutor(3) as pool:
+        last, regular, playoffs = pool.map(fetch_players_for_season,
+            [season_name(current - 1), season, season],
+            ["Regular Season", "Regular Season", "Playoffs"])
+
+    this = pd.concat([p for p in (regular, playoffs) if not p.empty], ignore_index=True)
+    this = this[this["GAME_ID"].isin(league_games["GAME_ID"])]
+    tracker = nf.PlayerTracker()
+    nf.replay_players(last, tracker)
+    nf.replay_players(this, tracker)
+    return tracker
+
+
+def get_injury_report(game_date):
+    """The latest injury report, or None (with a message) if there isn't one."""
+    try:
+        report = nba_injuries.fetch_latest_report(game_date)
+    except Exception as e:
+        print(f"Error: could not get the injury report: {e}")
+        return None
+    if report is None:
+        print("Warning: no injury report for this date yet")
+    return report
 
 
 def get_team_log(league_games, team_abbr, n_games=25):
@@ -158,8 +205,9 @@ def get_team_log(league_games, team_abbr, n_games=25):
 # Build the model input for one matchup
 # ---------------------------------------------------------------------------
 def build_game_vector(home_abbr, away_abbr, feature_names, game_date,
-                      league_games, strength):
+                      league_games, strength, absences):
     """
+    absences: {team abbreviation: that team's ABSENCE_COLS}
     Returns (X_row, missing) where X_row is a one-row DataFrame aligned to
     feature_names, and missing is the list of selected features that could
     not be computed (helps diagnose silent degradation).
@@ -176,6 +224,9 @@ def build_game_vector(home_abbr, away_abbr, feature_names, game_date,
 
     home_feats.update(strength.features(home_log["TEAM_ID"].iloc[0]))
     away_feats.update(strength.features(away_log["TEAM_ID"].iloc[0]))
+
+    home_feats.update(absences[home_abbr])
+    away_feats.update(absences[away_abbr])
 
     matchup = nf.build_matchup_features(home_feats, away_feats)
 
@@ -200,15 +251,33 @@ def predict_todays_games(model, feature_names, ratings):
 
     league_games = get_league_games(game_date)
     strength = get_team_strength(ratings, league_games, game_date)
+    tracker = get_player_tracker(league_games, game_date)
 
     print(f"Predictions for {game_date:%A, %B %d, %Y}")
+    report = get_injury_report(game_date)
 
-    predictions = []
+    predictions, picks = [], []
     for _, game in games_df.iterrows():
         name = f"{game['away_team']} @ {game['home_team']}"
+        absences, notes = {}, []
+        for side in ("away", "home"):
+            abbr, team = game[f"{side}_abbr"], game[f"{side}_team"]
+            value, statuses = nba_injuries.expected_missing(report, tracker, abbr)
+            team_id = nba_injuries.team_id(abbr)
+            absences[abbr] = {"missing_now": value,
+                              "missing_recent": tracker.missing_recent(team_id)}
+            if statuses is None:
+                if report is not None:
+                    notes.append(f"  Warning: no injury report from the {team} yet")
+                continue
+            for status in ("out", "doubtful", "questionable"):
+                names = [n for n, s in statuses.items() if s == status]
+                if names:
+                    notes.append(f"  {team} {status}: {', '.join(names)}")
+
         X_row, missing = build_game_vector(
             game["home_abbr"], game["away_abbr"], feature_names, game_date,
-            league_games, strength
+            league_games, strength, absences
         )
         if X_row is None:
             print(f"\n{name}\n  Error: skipped, no team data")
@@ -226,6 +295,8 @@ def predict_todays_games(model, feature_names, ratings):
 
         label = "Toss-up, leaning" if confidence < TOSS_UP_BELOW else "Winner:"
         print(f"\n{name}\n  {label} {winner} ({confidence:.1%})")
+        for note in notes:
+            print(note)
         if missing:
             print("  Warning: may be unreliable, some recent stats are missing")
 
@@ -234,7 +305,17 @@ def predict_todays_games(model, feature_names, ratings):
             "predicted_winner": winner, "home_win_prob": round(home_p, 4),
             "away_win_prob": round(away_p, 4), "confidence": round(confidence, 4),
         })
+        if has_started(game):
+            print("  Warning: game already started, pick not added to your record")
+        else:
+            picks.append({
+                "game_id": game["game_id"], "game_date": str(game_date),
+                "picked_at": f"{datetime.now():%Y-%m-%d %H:%M}",
+                "home_team": game["home_team"], "away_team": game["away_team"],
+                "predicted_winner": winner, "confidence": round(confidence, 4),
+            })
 
+    nba_results.record_picks(picks)
     return pd.DataFrame(predictions)
 
 
