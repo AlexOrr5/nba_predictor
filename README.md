@@ -31,11 +31,11 @@ pip install numpy pandas scikit-learn xgboost nba_api pypdfium2 pytest
 
 ## Statistics used
 
-Every statistic uses only games played before the one being predicted. Most are compared as **home team minus away team**, so a positive number means the home team's is higher. The model uses 53 of these comparisons.
+Every statistic uses only games played before the one being predicted. Most are compared as **home team minus away team**, so a positive number means the home team's is higher. The model uses 54 of these comparisons.
 
 ### Team strength
 
-These matter most: together they carry about 40% of the model's weight.
+These matter most: together they carry about 30% of the model's weight.
 
 | Statistic | What it means | How to read it |
 |---|---|---|
@@ -293,7 +293,7 @@ The model is trained twice: once to measure accuracy on a season it hasn't seen,
 | Saved model | 2000-01 to 2024-25 | 2025-26 | None |
 
 ```
-Trained on 2014-15 to 2025-26 (14429 games)
+Trained on 2000-01 to 2025-26 (31244 games)
 Test accuracy on 2025-26: 69.5%
 Always picking the home team: 55.4%
 ```
