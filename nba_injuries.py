@@ -2,8 +2,8 @@
 nba_injuries.py - Reads the NBA's official injury report.
 
 The league posts a PDF every 15 minutes listing each player who may miss a
-game. This finds the latest one and works out how much of each team's usual
-production is expected to be missing.
+game. This finds the latest one and works out how likely each regular is to
+sit out.
 """
 
 import re
@@ -98,22 +98,30 @@ def fetch_latest_report(game_date):
     return None
 
 
-def expected_missing(report, tracker, abbr):
+def chances_out(report, tracker, abbr):
     """
-    Returns (production expected to be missing, {player name: status}) for a
-    team's regulars. Without a report for the team, statuses is None and the
-    estimate comes from who missed the last game.
+    Returns ({player_id: chance of missing the game}, {player name: status})
+    for a team's regulars. Without a report for the team, statuses is None and
+    the chances come from who missed the last game.
+
+    Long absent players count as out unless the report says they may play. Not
+    being listed is no sign of a return: they may have been waived or benched.
     """
     team = team_id(abbr)
-    regulars = tracker.regulars(team)
+    chances = dict.fromkeys(tracker.long_absent(team), 1.0)
     if report is None or not report.has_team(abbr):
-        missed = tracker.missed_last_game(team)
-        return CHANCE_STILL_OUT * sum(regulars[p] for p in missed), None
+        chances.update(dict.fromkeys(tracker.missed_last_game(team), CHANCE_STILL_OUT))
+        return chances, None
 
-    total, statuses = 0.0, {}
-    for player, value in regulars.items():
+    statuses = {}
+    for player in chances:
+        status = report.status(tracker.names[player])
+        if status and status != "out":
+            chances[player] = CHANCE_OUT[status]
+            statuses[tracker.names[player]] = status
+    for player in tracker.regulars(team):
         status = report.status(tracker.names[player])
         if status:
-            total += value * CHANCE_OUT[status]
+            chances[player] = CHANCE_OUT[status]
             statuses[tracker.names[player]] = status
-    return total, statuses
+    return chances, statuses
