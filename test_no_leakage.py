@@ -6,6 +6,7 @@ not change when its own result, or any later result, changes. No network needed.
 import numpy as np
 import pandas as pd
 
+import nba_defense
 import nba_features as nf
 import nba_game_predictor as gp
 import nba_lineups
@@ -72,6 +73,12 @@ def make_stints(games, players):
             for g in home.itertuples()}
 
 
+def make_defense(games):
+    """Defensive stats that depend on each game's result."""
+    return {game: {g.TEAM_ID: {c: g.PLUS_MINUS + n for n, c in enumerate(nf.DEFENSE_COLS)}
+                   for g in rows.itertuples()} for game, rows in games.groupby("GAME_ID")}
+
+
 def build(monkeypatch, changed_from=None):
     data = {s: make_season(s) for s in SEASONS}
     if changed_from is not None:
@@ -82,6 +89,9 @@ def build(monkeypatch, changed_from=None):
     stints = {int(s[:4]): make_stints(*data[s]) for s in SEASONS}
     monkeypatch.setattr(nba_lineups, "season_stints",
                         lambda year, players, use_archive: stints[year])
+    defense = {int(s[:4]): make_defense(data[s][0]) for s in SEASONS}
+    monkeypatch.setattr(nba_defense, "season_defense",
+                        lambda year, game_ids, use_archive: defense[year])
     matchups, *_ = gp.build_matchup_dataset(*SEASONS)
     return matchups.sort_values(["GAME_DATE", "HOME"]).reset_index(drop=True)
 
@@ -100,5 +110,6 @@ def test_no_feature_sees_its_own_or_a_later_result(monkeypatch):
     later = before["GAME_DATE"] > date
     for col in ("diff_elo", "diff_season_margin", "diff_rating_short",
                 "diff_rating_long", "diff_PTS_roll5", "diff_missing_now",
-                "diff_available_talent"):
+                "diff_available_talent", "diff_DEF_RTG_roll10",
+                "diff_missing_defense"):
         assert not np.allclose(before.loc[later, col], after.loc[later, col]), col

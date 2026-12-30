@@ -211,6 +211,33 @@ def _download_game(game_id):
     return None
 
 
+_held = {}  # {year: {game id: play-by-play}}, the last season downloaded
+
+
+def get_plays(year, game_ids, use_archive):
+    """
+    {game id: play-by-play}, None for games that can't be downloaded. Keeps the
+    latest season, as lineups and defense both need the same games.
+    """
+    if year not in _held:
+        _held.clear()
+        _held[year] = _download_archive(year) if use_archive else {}
+    plays = _held[year]
+    wanted = [game for game in game_ids if plays.get(game) is None]
+    if wanted:
+        print(f"Downloading play-by-play for {len(wanted)} games...")
+        with ThreadPoolExecutor(3) as pool:
+            plays.update(zip(wanted, pool.map(_download_game, wanted)))
+    return plays
+
+
+def save_cache(path, data):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(path + ".tmp", "wb") as f:
+        pickle.dump(data, f)
+    os.replace(path + ".tmp", path)
+
+
 def season_stints(year, players, use_archive):
     """
     {GAME_ID: stints} for every game in `players`, a season of box scores.
@@ -225,12 +252,7 @@ def season_stints(year, players, use_archive):
     boxes = {game: box for game, box in players.groupby("GAME_ID") if game not in stints}
     if not boxes:
         return stints
-    plays = _download_archive(year) if use_archive else {}
-    wanted = [game for game in boxes if game not in plays]
-    if wanted:
-        print(f"Downloading play-by-play for {len(wanted)} games...")
-        with ThreadPoolExecutor(3) as pool:
-            plays.update(zip(wanted, pool.map(_download_game, wanted)))
+    plays = get_plays(year, list(boxes), use_archive)
 
     failed = 0
     for game, box in boxes.items():
@@ -240,10 +262,7 @@ def season_stints(year, players, use_archive):
             failed += 1
     if failed:
         print(f"Warning: no lineups for {failed} games, using their box scores only")
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(path + ".tmp", "wb") as f:
-        pickle.dump(stints, f)
-    os.replace(path + ".tmp", path)
+    save_cache(path, stints)
     return stints
 
 

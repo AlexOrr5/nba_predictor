@@ -31,6 +31,7 @@ from xgboost import XGBClassifier
 
 from nba_api.stats.endpoints import leaguegamefinder, leaguegamelog
 
+import nba_defense
 import nba_features as nf
 import nba_lineups
 
@@ -112,6 +113,8 @@ def build_matchup_dataset(start=FIRST_SEASON, end=LAST_SEASON):
         year = int(season[:4])
         stints = nba_lineups.season_stints(year, players, use_archive=True)
         games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
+        defense = nba_defense.season_defense(year, games["GAME_ID"], use_archive=True)
+        games = nba_defense.add_defense(games, defense)
         games = nf.add_rolling_features(games)
         games = nf.add_strength_features(games, strength)
         games = nf.add_absence_features(games, players, tracker, rated, stints)

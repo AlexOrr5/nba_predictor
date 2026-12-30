@@ -21,6 +21,7 @@ import pandas as pd
 from nba_api.stats.endpoints import scoreboardv3
 from nba_api.stats.static import teams
 
+import nba_defense
 import nba_features as nf
 import nba_injuries
 import nba_lineups
@@ -160,33 +161,33 @@ def get_team_strength(ratings, league_games, game_date):
 def get_players(saved_ratings, league_games, game_date):
     """
     Returns (tracker, ratings): each team's regulars and every player's rating
-    going into game_date. Last season is replayed first so players have
-    averages from opening night. Ratings start from the last saved season.
+    going into game_date. Ratings start from the last saved season. Two past
+    seasons are replayed for the averages, as a player who was injured for most
+    of last season still has games from the one before among their latest 20.
     """
     current = get_season_year(game_date)
     season = season_name(current)
-    with ThreadPoolExecutor(3) as pool:
-        last, regular, playoffs = pool.map(fetch_players_for_season,
-            [season_name(current - 1), season, season],
-            ["Regular Season", "Regular Season", "Playoffs"])
-
-    this = pd.concat([p for p in (regular, playoffs) if not p.empty], ignore_index=True)
-    this = this[this["GAME_ID"].isin(league_games["GAME_ID"])]
-    tracker = nf.PlayerTracker()
     saved = [year for year in saved_ratings if year < current]
     if not saved:
         raise RuntimeError("player ratings are missing. Run nba_game_predictor.py first.")
     ratings = copy.deepcopy(saved_ratings[max(saved)])
+    past = range(min(max(saved) + 1, current - 2), current)
 
-    for year in range(max(saved) + 1, current - 1):  # seasons since the last training
-        old = fetch_players_for_season(season_name(year))
-        nf.replay_players(old, tracker, ratings,
-                          nba_lineups.season_stints(year, old, use_archive=True))
-    if max(saved) == current - 1:
-        nf.replay_players(last, tracker)  # already in the saved ratings
-    else:
-        nf.replay_players(last, tracker, ratings,
-                          nba_lineups.season_stints(current - 1, last, use_archive=True))
+    with ThreadPoolExecutor(3) as pool:
+        regular = pool.submit(fetch_players_for_season, season, "Regular Season")
+        playoffs = pool.submit(fetch_players_for_season, season, "Playoffs")
+        old = dict(zip(past, pool.map(fetch_players_for_season, map(season_name, past))))
+        parts = [p for p in (regular.result(), playoffs.result()) if not p.empty]
+
+    this = pd.concat(parts, ignore_index=True)
+    this = this[this["GAME_ID"].isin(league_games["GAME_ID"])]
+    tracker = nf.PlayerTracker()
+    for year, players in old.items():
+        if year <= max(saved):
+            nf.replay_players(players, tracker)  # already in the saved ratings
+        else:  # since the last training
+            nf.replay_players(players, tracker, ratings,
+                              nba_lineups.season_stints(year, players, use_archive=True))
     nf.replay_players(this, tracker, ratings,
                       nba_lineups.season_stints(current, this, use_archive=False))
     ratings.advance_to(pd.Timestamp(game_date))
@@ -270,6 +271,10 @@ def predict_todays_games(model, feature_names, ratings, player_ratings):
     league_games = get_league_games(game_date)
     strength = get_team_strength(ratings, league_games, game_date)
     tracker, rated = get_players(player_ratings, league_games, game_date)
+
+    # After get_players, which has already downloaded the newest games
+    league_games = nba_defense.add_defense(league_games, nba_defense.season_defense(
+        get_season_year(game_date), league_games["GAME_ID"], use_archive=False))
 
     print(f"Predictions for {game_date:%A, %B %d, %Y}")
     report = get_injury_report(game_date)

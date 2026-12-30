@@ -50,3 +50,18 @@ def test_chances_out():
     chances, statuses = ni.chances_out(None, tracker, "DAL")
     assert chances == {3: 0.75}
     assert statuses is None
+
+
+def test_long_absent_player_is_out_unless_the_report_says_otherwise():
+    dal, tracker = ni.team_id("DAL"), nf.PlayerTracker()
+    tim, kyrie, other = (2, "Tim Hardaway Jr.", 30, 10.0), (3, "Kyrie Irving", 35, 20.0), \
+        (4, "Someone Else", 30, 10.0)
+    tracker.record_game(dal, [tim, kyrie, other])
+    for _ in range(nf.TEAM_GAMES):
+        tracker.record_game(dal, [other])
+
+    report = ni.parse_report(REPORT, date(2026, 12, 28))
+    chances, statuses = ni.chances_out(report, tracker, "DAL")
+    assert chances == {2: 0.5, 3: 1.0}  # Kyrie is not listed, which proves nothing
+    assert statuses == {"Tim Hardaway Jr.": "questionable"}
+    assert ni.chances_out(None, tracker, "DAL") == ({2: 1.0, 3: 1.0}, None)

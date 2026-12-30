@@ -103,12 +103,22 @@ def chances_out(report, tracker, abbr):
     Returns ({player_id: chance of missing the game}, {player name: status})
     for a team's regulars. Without a report for the team, statuses is None and
     the chances come from who missed the last game.
+
+    Long absent players count as out unless the report says they may play. Not
+    being listed is no sign of a return: they may have been waived or benched.
     """
     team = team_id(abbr)
+    chances = dict.fromkeys(tracker.long_absent(team), 1.0)
     if report is None or not report.has_team(abbr):
-        return dict.fromkeys(tracker.missed_last_game(team), CHANCE_STILL_OUT), None
+        chances.update(dict.fromkeys(tracker.missed_last_game(team), CHANCE_STILL_OUT))
+        return chances, None
 
-    chances, statuses = {}, {}
+    statuses = {}
+    for player in chances:
+        status = report.status(tracker.names[player])
+        if status and status != "out":
+            chances[player] = CHANCE_OUT[status]
+            statuses[tracker.names[player]] = status
     for player in tracker.regulars(team):
         status = report.status(tracker.names[player])
         if status:

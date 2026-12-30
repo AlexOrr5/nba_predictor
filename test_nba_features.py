@@ -22,7 +22,7 @@ def make_log(results, abbr="BOS", team_id=1):
                     for i in range(n)],
         "WL": list(results),
     })
-    for col in nf.BASE_NUM_COLS:
+    for col in nf.BASE_NUM_COLS + nf.DEFENSE_COLS:
         log[col] = rng.uniform(1, 100, n)
     return log
 
@@ -30,7 +30,7 @@ def make_log(results, abbr="BOS", team_id=1):
 def test_features_use_only_past_games():
     log = make_log("WL" * 15)
     changed = log.copy()
-    changed.loc[20:, nf.BASE_NUM_COLS] = 9999.0
+    changed.loc[20:, nf.BASE_NUM_COLS + nf.DEFENSE_COLS] = 9999.0
     changed.loc[20:, "WL"] = "W"
 
     cols = nf.per_team_feature_columns()
@@ -40,7 +40,8 @@ def test_features_use_only_past_games():
     # Game 20 itself must not see its own result, only games 0-19.
     pd.testing.assert_frame_equal(before.loc[:20], after.loc[:20])
     # The next game should see the change.
-    assert after.loc[21, "PTS_roll5"] != before.loc[21, "PTS_roll5"]
+    for col in ("PTS_roll5", "DEF_RTG_roll10"):
+        assert after.loc[21, col] != before.loc[21, col]
 
 
 def test_rolling_average_is_the_previous_five_games():
@@ -184,12 +185,12 @@ def box(*players):
 
 def test_missing_regular_is_counted_but_bench_player_is_not():
     t = nf.PlayerTracker()
-    t.record_game("A", box((1, 35, 20.0), (2, 30, 10.0), (3, 5, 2.0)))
+    t.record_game("A", box((1, 35, 20.0), (2, 30, 10.0), (3, 5, 2.0)), {1: 4.0, 2: 1.0})
     assert t.regulars("A") == {1: 20.0, 2: 10.0}
     t.record_game("A", box((2, 30, 10.0)))
-    assert t.missed["A"][-1] == 20.0
+    assert t.missed["A"][-1] == (20.0, 4.0)
     assert t.missed_last_game("A") == {1}
-    assert t.missing_recent("A") == 10.0  # 0 and 20 over two games
+    assert t.missing_recent("A") == (10.0, 2.0)  # 0 then 20, and 0 then 4
 
 
 def test_traded_player_is_not_missing():
@@ -225,3 +226,23 @@ def test_available_talent_counts_who_can_play():
     doubt = t.absence_features("A", {1: 0.5}, ratings)
     assert doubt["available_talent"] == pytest.approx(4.0 * 0.75 + 2.0 * 0.5)
     assert doubt["missing_now"] == pytest.approx(10.0)
+
+
+def test_missing_defense_counts_a_defender_who_scores_little():
+    t = nf.PlayerTracker()
+    t.record_game("A", box((1, 30, 5.0), (2, 30, 20.0)), {1: 6.0, 2: 0.5})
+    out = t.absence_features("A", {1: 1.0}, FixedRatings({1: 0.0, 2: 0.0}))
+    assert (out["missing_now"], out["missing_defense"]) == (5.0, 6.0)
+
+
+def test_star_returning_from_a_long_injury_adds_talent():
+    t, ratings = nf.PlayerTracker(), FixedRatings({1: 6.0, 2: 0.0})
+    t.record_game("A", box((1, 36, 20.0), (2, 24, 10.0)))
+    for _ in range(nf.TEAM_GAMES + 5):
+        t.record_game("A", box((2, 24, 10.0)))
+    assert t.long_absent("A") == {1}
+    back = t.absence_features("A", {}, ratings)
+    still_out = t.absence_features("A", {1: 1.0}, ratings)
+    assert back["available_talent"] == pytest.approx(8.0 * 0.75 + 2.0 * 0.5)
+    assert still_out["available_talent"] == pytest.approx(2.0 * 0.5)
+    assert still_out["missing_now"] == 0.0  # recent form already shows it
