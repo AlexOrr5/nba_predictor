@@ -5,11 +5,14 @@ Predicts the winner of NBA games, and how confident to be in each pick. It uses 
 | Tested on five seasons (2021-22 to 2025-26) | Accuracy |
 |---|---|
 | Always picking the home team | 55.3% |
+| Always picking the team with the better record | 63.1% |
 | All games | **66.5%** |
 | Picks at 60% confidence or higher (63% of games) | **72.4%** |
 | Picks at 75% confidence or higher (19% of games) | **83.8%** |
 
 Each season was predicted by a model trained only on earlier seasons, using injury reports published before tip-off.
+
+The better record is each team's win % that season going into the game. Ties, including opening night, go to the home team.
 
 **Contents:** [Quick start](#quick-start) · [Statistics used](#statistics-used) · [Trial runs](#trial-runs) · [How it fits together](#how-it-fits-together) · [Limits](#limits)
 
