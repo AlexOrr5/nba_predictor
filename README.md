@@ -276,7 +276,7 @@ flowchart TD
 | File | What it does |
 |---|---|
 | `nba_features.py` | Calculates every statistic above. Training and prediction share it, so their numbers can't drift apart. |
-| `nba_game_predictor.py` | Downloads the 2014-15 to 2025-26 regular seasons, trains the model and saves it. |
+| `nba_game_predictor.py` | Downloads the 2000-01 to 2025-26 regular seasons, trains the model and saves it. |
 | `nba_real_time.py` | Predicts today's games, or the next day that has any, and saves the picks. |
 | `nba_lineups.py` | Works out who was on the court and rates players. Past seasons come from [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data), this season from `nba_api`. |
 | `nba_defense.py` | Works out how each team defended, from the same play-by-play. |
@@ -289,8 +289,8 @@ The model is trained twice: once to measure accuracy on a season it hasn't seen,
 
 | Step | Learn from | Set the percentages | Test |
 |---|---|---|---|
-| Measure accuracy | 2014-15 to 2023-24 | 2024-25 | 2025-26 |
-| Saved model | 2014-15 to 2024-25 | 2025-26 | None |
+| Measure accuracy | 2000-01 to 2023-24 | 2024-25 | 2025-26 |
+| Saved model | 2000-01 to 2024-25 | 2025-26 | None |
 
 ```
 Trained on 2014-15 to 2025-26 (14429 games)
