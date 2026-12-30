@@ -1,0 +1,7 @@
+game_id,game_date,picked_at,home_team,away_team,predicted_winner,confidence,winner
+0022600471,2026-12-30,2026-12-30 01:41,Pistons,Pelicans,Pistons,0.8591,
+0022600472,2026-12-30,2026-12-30 01:41,Raptors,Wizards,Raptors,0.7547,
+0022600473,2026-12-30,2026-12-30 01:41,Bulls,Celtics,Celtics,0.8555,
+0022600474,2026-12-30,2026-12-30 01:41,Suns,76ers,Suns,0.5019,
+0022600475,2026-12-30,2026-12-30 01:41,Jazz,Knicks,Knicks,0.6672,
+0022600476,2026-12-30,2026-12-30 01:41,Warriors,Rockets,Rockets,0.7888,
