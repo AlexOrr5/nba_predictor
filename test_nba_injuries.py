@@ -2,8 +2,6 @@
 
 from datetime import date
 
-import pytest
-
 import nba_features as nf
 import nba_injuries as ni
 
@@ -36,7 +34,7 @@ def test_date_not_covered():
     assert ni.parse_report(REPORT, date(2027, 1, 5)) is None
 
 
-def test_expected_missing():
+def test_chances_out():
     dal, tracker = ni.team_id("DAL"), nf.PlayerTracker()
     luka, tim, kyrie = (1, "Luka Dončić", 35, 30.0), (2, "Tim Hardaway Jr.", 30, 10.0), \
         (3, "Kyrie Irving", 35, 20.0)
@@ -44,11 +42,11 @@ def test_expected_missing():
     tracker.record_game(dal, [luka, tim])
 
     report = ni.parse_report(REPORT, date(2026, 12, 28))
-    value, statuses = ni.expected_missing(report, tracker, "DAL")
-    assert value == pytest.approx(30.0 * 1.0 + 10.0 * 0.5)
+    chances, statuses = ni.chances_out(report, tracker, "DAL")
+    assert chances == {1: 1.0, 2: 0.5}
     assert statuses == {"Luka Dončić": "out", "Tim Hardaway Jr.": "questionable"}
 
     # No report: fall back to who missed the last game.
-    value, statuses = ni.expected_missing(None, tracker, "DAL")
-    assert value == pytest.approx(20.0 * 0.75)
+    chances, statuses = ni.chances_out(None, tracker, "DAL")
+    assert chances == {3: 0.75}
     assert statuses is None

@@ -1,14 +1,14 @@
 # NBA Game Predictor
 
-Predicts the winner of NBA games, and how confident to be in each pick. It uses `nba_api` for data, the NBA's official injury report for who is out, and an XGBoost decision tree model.
+Predicts the winner of NBA games, and how confident to be in each pick. It uses `nba_api` for box scores, play-by-play to rate players, the NBA's official injury report for who is out, and an XGBoost decision tree model.
 
 | Tested on five seasons (2021-22 to 2025-26) | Accuracy |
 |---|---|
 | Always picking the home team | 55.3% |
 | Always picking the team with the better record | 63.1% |
-| All games | **66.5%** |
-| Picks at 60% confidence or higher (63% of games) | **72.4%** |
-| Picks at 75% confidence or higher (19% of games) | **83.8%** |
+| All games | **67.1%** |
+| Picks at 60% confidence or higher (68% of games) | **72.4%** |
+| Picks at 75% confidence or higher (22% of games) | **82.4%** |
 
 Each season was predicted by a model trained only on earlier seasons, using injury reports published before tip-off.
 
@@ -77,6 +77,25 @@ A regular is anyone averaging 15 or more minutes. Each one's value is their aver
 
 The injury report decides how much of a player's value counts as missing: Out 100%, Doubtful 75%, Questionable 50%, Probable 10%.
 
+### Available talent
+
+One statistic adds up how good the regulars expected to play are, using a rating for each player.
+
+| Step | How it works |
+|---|---|
+| Who was on the court | Play-by-play is split into stretches with the same ten players, and the score change in each |
+| Player rating | Points per 48 minutes a player adds compared with an average one. It starts from their box scores, then moves toward how their team does with them on the court, given who else is out there. Games count half as much after 300 days. |
+| Available talent | Each regular's rating above a replacement player (-2), times their share of the game, times their chance of playing |
+
+Tested on the same five seasons with and without this statistic:
+
+| | Without | With |
+|---|---|---|
+| Accuracy | 66.8% | 67.1% |
+| Log loss (how good the percentages are, lower is better) | 0.613 | 0.606 |
+
+The better percentages are a clear gain. The extra accuracy is small enough to be luck. Rating players by box scores alone gave a little over half of the log loss gain.
+
 ### Schedule
 
 | Statistic | What it means |
@@ -88,6 +107,8 @@ The injury report decides how much of a player's value counts as missing: Out 10
 Defense is not measured directly. It counts through point margin and the strength ratings. Adding steals, blocks, opponent shooting and separate offensive and defensive rebounding made no real difference in testing.
 
 ## Trial runs
+
+These were run before available talent was added, so the current model's percentages will differ.
 
 The saved model was run on every game from December 26 to 28, 2026, using the injury report from about 30 minutes before each tip-off. It was not trained on any games from this season.
 
@@ -210,11 +231,14 @@ This was a good three days. Over 24 games luck plays a large part, so expect the
 flowchart TD
     API[(nba_api)] --> train["nba_game_predictor.py<br/>(train)"]
     API --> predict["nba_real_time.py<br/>(predict)"]
+    pbp[(Play-by-play)] --> lineups["nba_lineups.py<br/>(rate players)"]
+    lineups --> train
+    lineups --> predict
     report[(NBA injury report)] --> injuries["nba_injuries.py<br/>(who is out)"]
     injuries --> predict
     features["nba_features.py<br/>(shared statistics)"] --> train
     features --> predict
-    train --> model["nba_model.pkl<br/>feature_names.pkl<br/>team_ratings.pkl"]
+    train --> model["nba_model.pkl<br/>feature_names.pkl<br/>team_ratings.pkl<br/>player_ratings.pkl.gz"]
     model --> predict
     predict --> csv["predictions_*.csv"]
     predict --> picks["picks.csv"]
@@ -226,6 +250,7 @@ flowchart TD
 | `nba_features.py` | Calculates every statistic above. Training and prediction share it, so their numbers can't drift apart. |
 | `nba_game_predictor.py` | Downloads the 2014-15 to 2025-26 regular seasons, trains the model and saves it. |
 | `nba_real_time.py` | Predicts today's games, or the next day that has any, and saves the picks. |
+| `nba_lineups.py` | Works out who was on the court and rates players. Past seasons come from [shufinskiy/nba_data](https://github.com/shufinskiy/nba_data), this season from `nba_api`. |
 | `nba_injuries.py` | Reads the NBA's latest injury report. If a team has not reported yet, it goes by who missed the last game. |
 | `nba_results.py` | Fills in winners in `picks.csv` and prints the running accuracy. Only picks made before tip-off are recorded. |
 
@@ -250,4 +275,5 @@ This runs higher than live accuracy should. It is a single season, and training 
 
 - **Playoffs:** the model learned from regular season games only.
 - **Early season:** games are skipped, or marked with a warning, until teams have played enough.
+- **First run is slower:** each game's play-by-play is downloaded once, then kept in `lineup_cache/`.
 - **Late news:** a player ruled out after you run it is not counted. Run it again before tip-off to update the picks.

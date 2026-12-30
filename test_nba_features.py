@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 import nba_features as nf
+import nba_lineups
 
 
 def make_log(results, abbr="BOS", team_id=1):
@@ -205,7 +206,22 @@ def test_missing_recent_does_not_see_the_current_game():
     players = pd.DataFrame(rows, columns=["GAME_ID", "GAME_DATE", "PLAYER_ID"])
     players = players.assign(TEAM_ID=7, PLAYER_NAME="x", MIN=30, **{c: 0 for c in stats})
     players["PTS"] = 10
-    found = nf.replay_players(players, nf.PlayerTracker())
-    assert found[("g1", 7)] == (0.0, 0.0)
-    assert found[("g2", 7)] == (10.0, 0.0)
-    assert found[("g3", 7)] == (10.0, 5.0)
+    found = nf.replay_players(players, nf.PlayerTracker(), nba_lineups.PlayerRatings())
+    missing = {game: (f["missing_now"], f["missing_recent"]) for (game, _), f in found.items()}
+    assert missing == {"g1": (0.0, 0.0), "g2": (10.0, 0.0), "g3": (10.0, 5.0)}
+
+
+class FixedRatings:
+    def __init__(self, ratings):
+        self.rating = ratings.get
+
+
+def test_available_talent_counts_who_can_play():
+    t = nf.PlayerTracker()
+    t.record_game("A", box((1, 36, 20.0), (2, 24, 10.0), (3, 24, 5.0)))
+    ratings = FixedRatings({1: 6.0, 2: 0.0, 3: -5.0})  # 3 is below replacement
+    everyone = t.absence_features("A", {}, ratings)
+    assert everyone["available_talent"] == pytest.approx(8.0 * 0.75 + 2.0 * 0.5)
+    doubt = t.absence_features("A", {1: 0.5}, ratings)
+    assert doubt["available_talent"] == pytest.approx(4.0 * 0.75 + 2.0 * 0.5)
+    assert doubt["missing_now"] == pytest.approx(10.0)

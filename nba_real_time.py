@@ -9,6 +9,7 @@ placeholder stats.
 """
 
 import copy
+import gzip
 import pickle
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,7 @@ from nba_api.stats.static import teams
 
 import nba_features as nf
 import nba_injuries
+import nba_lineups
 import nba_results
 from nba_game_predictor import fetch_games_for_season, fetch_players_for_season
 
@@ -155,10 +157,11 @@ def get_team_strength(ratings, league_games, game_date):
     return strength
 
 
-def get_player_tracker(league_games, game_date):
+def get_players(saved_ratings, league_games, game_date):
     """
-    Each team's regulars going into game_date. Last season is replayed first
-    so players have averages from opening night.
+    Returns (tracker, ratings): each team's regulars and every player's rating
+    going into game_date. Last season is replayed first so players have
+    averages from opening night. Ratings start from the last saved season.
     """
     current = get_season_year(game_date)
     season = season_name(current)
@@ -170,9 +173,24 @@ def get_player_tracker(league_games, game_date):
     this = pd.concat([p for p in (regular, playoffs) if not p.empty], ignore_index=True)
     this = this[this["GAME_ID"].isin(league_games["GAME_ID"])]
     tracker = nf.PlayerTracker()
-    nf.replay_players(last, tracker)
-    nf.replay_players(this, tracker)
-    return tracker
+    saved = [year for year in saved_ratings if year < current]
+    if not saved:
+        raise RuntimeError("player ratings are missing. Run nba_game_predictor.py first.")
+    ratings = copy.deepcopy(saved_ratings[max(saved)])
+
+    for year in range(max(saved) + 1, current - 1):  # seasons since the last training
+        old = fetch_players_for_season(season_name(year))
+        nf.replay_players(old, tracker, ratings,
+                          nba_lineups.season_stints(year, old, use_archive=True))
+    if max(saved) == current - 1:
+        nf.replay_players(last, tracker)  # already in the saved ratings
+    else:
+        nf.replay_players(last, tracker, ratings,
+                          nba_lineups.season_stints(current - 1, last, use_archive=True))
+    nf.replay_players(this, tracker, ratings,
+                      nba_lineups.season_stints(current, this, use_archive=False))
+    ratings.advance_to(pd.Timestamp(game_date))
+    return tracker, ratings
 
 
 def get_injury_report(game_date):
@@ -243,7 +261,7 @@ def _clean(v):
 # ---------------------------------------------------------------------------
 # Predict today's games
 # ---------------------------------------------------------------------------
-def predict_todays_games(model, feature_names, ratings):
+def predict_todays_games(model, feature_names, ratings, player_ratings):
     games_df, game_date = find_next_game_day()
     if games_df is None or games_df.empty:
         print("No games found in the next two weeks.")
@@ -251,7 +269,7 @@ def predict_todays_games(model, feature_names, ratings):
 
     league_games = get_league_games(game_date)
     strength = get_team_strength(ratings, league_games, game_date)
-    tracker = get_player_tracker(league_games, game_date)
+    tracker, rated = get_players(player_ratings, league_games, game_date)
 
     print(f"Predictions for {game_date:%A, %B %d, %Y}")
     report = get_injury_report(game_date)
@@ -262,10 +280,9 @@ def predict_todays_games(model, feature_names, ratings):
         absences, notes = {}, []
         for side in ("away", "home"):
             abbr, team = game[f"{side}_abbr"], game[f"{side}_team"]
-            value, statuses = nba_injuries.expected_missing(report, tracker, abbr)
-            team_id = nba_injuries.team_id(abbr)
-            absences[abbr] = {"missing_now": value,
-                              "missing_recent": tracker.missing_recent(team_id)}
+            chances, statuses = nba_injuries.chances_out(report, tracker, abbr)
+            absences[abbr] = tracker.absence_features(
+                nba_injuries.team_id(abbr), chances, rated)
             if statuses is None:
                 if report is not None:
                     notes.append(f"  Warning: no injury report from the {team} yet")
@@ -329,8 +346,10 @@ def main():
         feature_names = pickle.load(f)
     with open("team_ratings.pkl", "rb") as f:
         ratings = pickle.load(f)
+    with gzip.open("player_ratings.pkl.gz", "rb") as f:
+        player_ratings = pickle.load(f)
 
-    preds = predict_todays_games(model, feature_names, ratings)
+    preds = predict_todays_games(model, feature_names, ratings, player_ratings)
     if preds is not None and not preds.empty:
         preds.to_csv(f"predictions_{datetime.now():%Y%m%d_%H%M%S}.csv", index=False)
 

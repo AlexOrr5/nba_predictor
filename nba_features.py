@@ -337,11 +337,12 @@ def add_strength_features(games, strength):
 # ---------------------------------------------------------------------------
 # Missing players
 # ---------------------------------------------------------------------------
-ABSENCE_COLS = ["missing_now", "missing_recent"]
+ABSENCE_COLS = ["missing_now", "missing_recent", "available_talent"]
 
 REGULAR_MIN_MINUTES = 15  # average minutes that make a player a regular
 PLAYER_GAMES = 20         # games used for a player's averages
 TEAM_GAMES = 10           # a regular has played in one of these
+REPLACEMENT_RATING = -2.0  # rating of a player any team could sign
 
 
 def game_score(p):
@@ -384,6 +385,22 @@ class PlayerTracker:
         missed = self.missed[team_id]
         return float(np.mean(missed)) if missed else 0.0
 
+    def absence_features(self, team_id, chance_out, ratings):
+        """
+        ABSENCE_COLS going into a game. chance_out: {player_id: 0 to 1}, for
+        regulars who may miss it. ratings: an nba_lineups.PlayerRatings.
+        """
+        missing = talent = 0.0
+        for player, score in self.regulars(team_id).items():
+            out = chance_out.get(player, 0.0)
+            minutes = np.mean([m for m, _ in self.recent[player]])
+            value = max(ratings.rating(player) - REPLACEMENT_RATING, 0.0)
+            missing += out * score
+            talent += (1 - out) * value * minutes / 48
+        return {"missing_now": float(missing),
+                "missing_recent": self.missing_recent(team_id),
+                "available_talent": float(talent)}
+
     def record_game(self, team_id, players):
         """players: (player_id, name, minutes, game score) for all who played."""
         played = {p[0] for p in players}
@@ -396,31 +413,43 @@ class PlayerTracker:
             self.recent[player].append((minutes, score))
 
 
-def replay_players(players, tracker):
+def replay_players(players, tracker, ratings=None, stints=None):
     """
     Run one season of player box scores through the tracker, in date order.
-    Returns {(GAME_ID, TEAM_ID): (missing_now, missing_recent)}, where
-    missing_now is the production of regulars who did not play that game.
+    With ratings, updates those too and returns {(GAME_ID, TEAM_ID): that
+    team's ABSENCE_COLS}, counting regulars who did not play as missing.
+    stints: {GAME_ID: stints} from nba_lineups.
     """
     tracker.start_season()
     players = players[players["MIN"].fillna(0) > 0].copy()
     players["SCORE"] = game_score(players)
     result = {}
-    for (_, game_id, team_id), box in players.groupby(["GAME_DATE", "GAME_ID", "TEAM_ID"]):
-        before = tracker.missing_recent(team_id)
-        tracker.record_game(team_id, list(zip(
-            box["PLAYER_ID"], box["PLAYER_NAME"], box["MIN"], box["SCORE"])))
-        result[(game_id, team_id)] = (tracker.missed[team_id][-1], before)
+    for date, day in players.groupby("GAME_DATE"):
+        if ratings is not None:
+            ratings.advance_to(pd.Timestamp(date))
+        for game_id, game in day.groupby("GAME_ID"):
+            everyone = []
+            for team_id, box in game.groupby("TEAM_ID"):
+                rows = list(zip(box["PLAYER_ID"], box["PLAYER_NAME"], box["MIN"], box["SCORE"]))
+                if ratings is not None:
+                    played = {r[0] for r in rows}
+                    out = {p: 1.0 for p in tracker.regulars(team_id) if p not in played}
+                    result[(game_id, team_id)] = tracker.absence_features(
+                        team_id, out, ratings)
+                tracker.record_game(team_id, rows)
+                everyone += rows
+            if ratings is not None:
+                ratings.record_game((stints or {}).get(game_id, []), everyone)
     return result
 
 
-def add_absence_features(games, players, tracker):
+def add_absence_features(games, players, tracker, ratings, stints):
     """Add ABSENCE_COLS to one season of league games."""
-    found = replay_players(players, tracker)
+    found = replay_players(players, tracker, ratings, stints)
     games = games.copy()
-    values = [found.get(key, (np.nan, np.nan))
-              for key in zip(games["GAME_ID"], games["TEAM_ID"])]
-    games[ABSENCE_COLS] = np.array(values, dtype=float)
+    unknown = dict.fromkeys(ABSENCE_COLS, np.nan)
+    values = [found.get(key, unknown) for key in zip(games["GAME_ID"], games["TEAM_ID"])]
+    games[ABSENCE_COLS] = pd.DataFrame(values)[ABSENCE_COLS].to_numpy(dtype=float)
     return games
 
 

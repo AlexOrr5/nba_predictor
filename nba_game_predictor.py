@@ -16,6 +16,7 @@ Key changes from v4.0:
 """
 
 import copy
+import gzip
 import pickle
 import sys
 import time
@@ -31,6 +32,7 @@ from xgboost import XGBClassifier
 from nba_api.stats.endpoints import leaguegamefinder, leaguegamelog
 
 import nba_features as nf
+import nba_lineups
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -91,12 +93,14 @@ def generate_season_list(start, end):
 # ---------------------------------------------------------------------------
 def build_matchup_dataset(start=FIRST_SEASON, end=LAST_SEASON):
     """
-    Returns (matchups, ratings) where ratings maps each season's start year to
-    the team strength at its end, so the live predictor can pick up from there.
+    Returns (matchups, ratings, player_ratings). The last two map each season's
+    start year to the team strength and player ratings at its end, so the live
+    predictor can pick up from there.
     """
     strength = nf.TeamStrength()
     tracker = nf.PlayerTracker()
-    ratings = {}
+    rated = nba_lineups.PlayerRatings()
+    ratings, player_ratings = {}, {}
     all_games = []
     for season in generate_season_list(start, end):
         with ThreadPoolExecutor(2) as pool:
@@ -105,12 +109,16 @@ def build_matchup_dataset(start=FIRST_SEASON, end=LAST_SEASON):
             players = players.result()
         if games.empty or players.empty:
             raise RuntimeError(f"no games returned for the {season} season")
+        year = int(season[:4])
+        stints = nba_lineups.season_stints(year, players, use_archive=True)
         games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
         games = nf.add_rolling_features(games)
         games = nf.add_strength_features(games, strength)
-        games = nf.add_absence_features(games, players, tracker)
-        games["SEASON_NUM"] = int(season[:4])
-        ratings[int(season[:4])] = copy.deepcopy(strength)
+        games = nf.add_absence_features(games, players, tracker, rated, stints)
+        games["SEASON_NUM"] = year
+        ratings[year] = copy.deepcopy(strength)
+        player_ratings[year] = copy.deepcopy(rated)
+        player_ratings.pop(year - 2, None)  # large, and only two are saved
         all_games.append(games)
 
     df = pd.concat(all_games, ignore_index=True)
@@ -139,7 +147,7 @@ def build_matchup_dataset(start=FIRST_SEASON, end=LAST_SEASON):
         matchup_rows.append(row)
 
     matchups = pd.DataFrame(matchup_rows).sort_values("GAME_DATE").reset_index(drop=True)
-    return matchups, ratings
+    return matchups, ratings, player_ratings
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +215,7 @@ def _calibrate(base, X_cal, y_cal):
 # 5. MAIN
 # ---------------------------------------------------------------------------
 def main():
-    dataset, ratings = build_matchup_dataset()
+    dataset, ratings, player_ratings = build_matchup_dataset()
     accuracy, home_rate = evaluate(dataset)
 
     # The saved model is refit with every season, including the test season.
@@ -219,6 +227,8 @@ def main():
     # Two seasons are enough: live predictions start from the one before theirs.
     with open("team_ratings.pkl", "wb") as f:
         pickle.dump({year: ratings[year] for year in sorted(ratings)[-2:]}, f)
+    with gzip.open("player_ratings.pkl.gz", "wb") as f:
+        pickle.dump(player_ratings, f)
 
     print(f"Trained on {FIRST_SEASON} to {LAST_SEASON} ({len(dataset)} games)")
     print(f"Test accuracy on {LAST_SEASON}: {accuracy:.1%}")
