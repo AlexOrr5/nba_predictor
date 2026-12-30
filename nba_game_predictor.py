@@ -37,7 +37,7 @@ import nba_lineups
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-FIRST_SEASON = "2014-15"
+FIRST_SEASON = "2000-01"
 LAST_SEASON = "2025-26"
 
 API_FETCH_TIMEOUT = 60

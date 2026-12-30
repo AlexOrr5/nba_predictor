@@ -197,6 +197,7 @@ def _download_archive(year):
     with tarfile.open(fileobj=io.BytesIO(response.content)) as tar:
         table = next(m for m in tar if m.name.endswith(".csv"))
         plays = pd.read_csv(tar.extractfile(table), low_memory=False)
+    plays["actionType"] = plays["actionType"].str.strip()  # padded in old seasons
     return {f"{game:010d}": g for game, g in plays.groupby("gameId")}
 
 
